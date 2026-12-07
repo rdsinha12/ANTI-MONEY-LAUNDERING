@@ -1,0 +1,25 @@
+# Direct dependencies of the AML pipeline (minimum versions).
+# Exact versions used for validation are pinned in requirements-lock.txt.
+# Python >= 3.10 (validated with Python 3.11.17).
+numpy>=1.26
+pandas>=2.1
+pyarrow>=14
+scipy>=1.11
+scikit-learn>=1.4
+imbalanced-learn>=0.12
+networkx>=3.5
+numba>=0.59
+xgboost>=2.0
+lightgbm>=4.0
+catboost>=1.2
+shap>=0.45
+lime>=0.2.0.1
+matplotlib>=3.8
+seaborn>=0.13
+PyYAML>=6.0
+psutil>=5.9
+joblib>=1.3
+
+# Development / validation
+pytest>=8.0
+statsmodels>=0.14      # used only by the test suite (reference Benjamini-Hochberg implementation)

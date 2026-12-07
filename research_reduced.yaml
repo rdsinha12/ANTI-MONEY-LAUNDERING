@@ -1,0 +1,281 @@
+# =============================================================================
+# REDUCED RESEARCH CONFIGURATION  (official IBM IT-AML HI-Small dataset)
+# =============================================================================
+# Identical to configs/research.yaml EXCEPT for two documented deviations from the
+# proposal, made because the full design extrapolates to 115-170 days of compute on
+# the available hardware (docs/limitations.md, docs/methodology_decisions.md D-31):
+#
+#   1. dataset.sample.fraction: 0.10   stratified 10% random sample (prevalence preserved,
+#                                      fixed seed); graphs still use the full network
+#                                      minus the evaluation rows (graph_scope G1)
+#   2. search.n_iter: 10               instead of 30
+#
+# Unchanged: 5x3 outer CV, 3-fold inner CV, seven learners, four imbalance strategies,
+# both feature sets, six family ablations, 1,000 betweenness pivots, SHAP/LIME protocol,
+# statistical procedure.  Outputs go to */reduced/ and never mix with the full run.
+#
+# Markers:  [P §x.y] specified by the proposal   [D-nn] decision in docs/methodology_decisions.md
+# =============================================================================
+
+run:
+  profile: research                 # research | smoke_test (labels every output)
+  label: "REDUCED RESEARCH RUN - 10% stratified sample of IT-AML HI-Small, 10 search iterations"
+
+paths:
+  project_root: ".."                # relative to this YAML file
+  dataset_dir: "DATASET AML"        # discovered location of the raw files (never modified)
+  transactions_file: "HI-Small_Trans.csv"
+  accounts_file: "HI-Small_accounts.csv"
+  patterns_file: "HI-Small_Patterns.txt"
+  processed_dir: "data/processed/reduced"   # compact parquet copy + fold pre-processing states
+  artifacts_dir: "artifacts/reduced"        # splits, graphs, graph features, checkpoints
+  results_dir: "results/reduced"            # metrics, statistics, explanations, report
+  logs_dir: "logs/reduced"
+
+dataset:
+  timestamp_format: "%Y/%m/%d %H:%M"
+  chunk_rows: 500000                # chunked CSV ingestion
+  # The raw header contains the name "Account" twice (sender, then beneficiary).
+  # Columns are therefore mapped strictly by POSITION; the raw names are verified.
+  columns:
+    - {position: 0,  raw: "Timestamp",          name: timestamp}
+    - {position: 1,  raw: "From Bank",          name: from_bank}
+    - {position: 2,  raw: "Account",            name: sender_account}
+    - {position: 3,  raw: "To Bank",            name: to_bank}
+    - {position: 4,  raw: "Account",            name: beneficiary_account}
+    - {position: 5,  raw: "Amount Received",    name: amount_received}
+    - {position: 6,  raw: "Receiving Currency", name: receiving_currency}
+    - {position: 7,  raw: "Amount Paid",        name: amount_paid}
+    - {position: 8,  raw: "Payment Currency",   name: payment_currency}
+    - {position: 9,  raw: "Payment Format",     name: payment_format}
+    - {position: 10, raw: "Is Laundering",      name: is_laundering}
+  accounts_columns: ["Bank Name", "Bank ID", "Account Number", "Entity ID", "Entity Name"]
+  accounts_id_column: "Account Number"
+  node_key: account                 # [P §7.4] one node per unique account identifier  (alt: bank_account) [D-03]
+  # Optional row sampling - a DEVIATION from the proposal [D-31]; fraction: null = the complete dataset.
+  #   graph_scope: full_minus_evaluation -> graphs use ALL non-sampled transactions + sampled training rows
+  #                sample_training       -> graphs use sampled training rows only
+  sample:
+    fraction: 0.10                  # DEVIATION [D-31] (proposal: complete dataset)
+    seed: 20261011
+    graph_scope: full_minus_evaluation
+  # Reference statistics recorded in the proposal [P §7.2].  They are CHECKED, never
+  # imposed: a mismatch produces a discrepancy report, it does not alter the data.
+  expected:
+    n_transactions: 5078345
+    n_laundering: 5177
+    n_legitimate: 5073168
+    laundering_prevalence_pct: 0.101943
+    n_account_records: 518581
+    n_unique_transacting_accounts: 515080
+    first_timestamp: "2022-09-01 00:00:00"
+    last_timestamp: "2022-09-18 16:18:00"
+    prevalence_tolerance_pct: 0.000001
+
+preprocessing:
+  # [P §7.3] composite duplicate key "sender, beneficiary, amount, timestamp".
+  # "amount" is not disambiguated in the proposal -> amount_paid [D-04].
+  duplicate_key: [sender_id, beneficiary_id, amount_paid, timestamp]
+  duplicate_keep: first             # earliest row_id is kept; removal applies to TRAINING partitions only
+  numeric_features: [amount_received, amount_paid]            # median-imputed [P §7.3]
+  time_features: [timestamp_minutes, hour, day_of_week]       # [D-05]
+  frequency_encoded:                                          # frequency encoding [P §7.3]
+    [from_bank, to_bank, sender_account, beneficiary_account,
+     receiving_currency, payment_currency, payment_format]
+  unseen_category_value: 0.0        # categories unseen in the training partition -> frequency 0 [D-06]
+  minmax_scaling: true              # applied uniformly to every learner [P §7.3]
+  minmax_clip: false
+
+graph:
+  # How graph features are produced for the INNER folds.  [D-01] (leakage audit)
+  #   inner_train_graph : one graph per inner training fold in addition to the outer-training-fold
+  #                       graph, so inner-validation topology never reaches inner-training features
+  #                       (honours the guarantee stated in §7.1/§7.4).
+  #   outer_train_graph : proposal-literal timing ("exactly one graph per outer training fold,
+  #                       computed before inner tuning").  Inner-validation transactions are then
+  #                       inside the graph used for inner tuning.
+  inner_fold_policy: inner_train_graph
+  edge_amount_column: amount_paid   # w_ij = cumulative amount transferred i -> j [P §7.4] [D-07]
+  self_loops: keep                  # keep | drop  (A_ii = 1 when an account pays itself) [D-08]
+  history_indicator: per_endpoint   # per_endpoint | combined  [D-09]
+  pagerank:
+    alpha: 0.85                     # [P §7.5]
+    tol: 1.0e-6                     # [P §7.5]
+    max_iter: 100                   # [P §7.5]
+    tol_scaling: absolute           # absolute: stop when L1 change < tol | networkx: stop when L1 change < N*tol [D-10]
+    on_nonconvergence: error        # error | warn
+  betweenness:
+    k_pivots: 1000                  # [P §7.5] pivot-sampled Brandes
+    pivot_seed: 20260901            # fixed pivot seed [P §7.5]
+    epsilon: 1.0                    # d_ij = 1 / (w_ij + epsilon) [P §7.5]
+    normalized: true
+    backend: numba                  # numba (parallel, verified against NetworkX) | networkx (reference, slow) [D-11]
+    accumulation_chunks: 16         # fixed -> results independent of thread count
+  save_edge_tables: true
+
+feature_selection:                  # [P §7.6]; numeric thresholds are not given in the proposal [D-12]
+  correlation_method: pearson
+  correlation_threshold: 0.95
+  vif_threshold: 10.0
+  vif_columns: graph                # graph: the graph (centrality) columns | all
+  importance:
+    n_estimators: 100
+    max_depth: 12
+    min_samples_leaf: 20
+    max_samples: 0.25
+  importance_threshold: 0.001       # features below this share in EVERY inner training fold = exclusion candidates
+  apply_exclusions: false           # false: diagnostics are recorded, all features retained [D-12]
+
+imbalance:
+  strategies: [none, smote, adasyn, smote_enn]   # [P §7.7]
+  sampling_strategy: auto           # imbalanced-learn default: oversample minority to 1:1 [D-13]
+  smote_k_neighbors: 5
+  adasyn_n_neighbors: 5
+  enn_n_neighbors: 3
+  enn_kind_sel: all
+  cache_resampled_to_disk: true     # resampled training matrices of the active cell are cached and deleted afterwards
+  keep_resampled_cache: false
+
+cv:
+  outer_splits: 5                   # [P §7.1]
+  outer_repeats: 3                  # [P §7.1]
+  repeat_seeds: [2026, 2027, 2028]  # three fixed repeat seeds [P §7.1]
+  inner_splits: 3                   # [P §7.1]
+  inner_seed: 4242
+
+search:
+  n_iter: 10                        # DEVIATION [D-31] (proposal §7.9: 30)
+  tuning_seed: 7919                 # the same tuning seed for every search [P §7.9]
+  primary_metric: pr_auc_ap         # PR-AUC as average precision (scikit-learn "average_precision") [D-14]
+
+seeds:
+  model_seed: 1234
+  resampling_seed: 5678
+  explanation_seed: 91011
+  bootstrap_seed: 121314
+
+learners:
+  enabled: [logistic_regression, decision_tree, random_forest, xgboost, lightgbm, catboost, stacking]   # [P §7.8]
+  # Search spaces are NOT specified in the proposal; they are implementation decisions [D-15].
+  # No class weights / scale_pos_weight anywhere: cost-sensitive learning is out of scope [P §6].
+  # Spec: {dist: loguniform|uniform, low, high} | {dist: randint, low, high} (inclusive) | {choice: [...]}
+  fixed:
+    logistic_regression: {solver: lbfgs, max_iter: 300}
+    decision_tree: {}
+    random_forest: {bootstrap: true}
+    xgboost: {tree_method: hist, eval_metric: aucpr, verbosity: 0}
+    lightgbm: {subsample_freq: 1, verbose: -1, deterministic: true, force_row_wise: true}
+    catboost: {verbose: 0, allow_writing_files: false}
+  spaces:
+    logistic_regression:
+      C: {dist: loguniform, low: 0.001, high: 100.0}
+    decision_tree:
+      max_depth: {dist: randint, low: 3, high: 24}
+      min_samples_leaf: {dist: randint, low: 1, high: 200}
+      min_samples_split: {dist: randint, low: 2, high: 200}
+      criterion: {choice: [gini, entropy]}
+      max_features: {choice: [null, sqrt, 0.5]}
+    random_forest:
+      n_estimators: {dist: randint, low: 100, high: 300}
+      max_depth: {choice: [8, 12, 16, 20, null]}
+      min_samples_leaf: {dist: randint, low: 1, high: 50}
+      min_samples_split: {dist: randint, low: 2, high: 50}
+      max_features: {choice: [sqrt, log2, 0.5]}
+      max_samples: {dist: uniform, low: 0.5, high: 1.0}
+    xgboost:
+      n_estimators: {dist: randint, low: 200, high: 800}
+      learning_rate: {dist: loguniform, low: 0.01, high: 0.3}
+      max_depth: {dist: randint, low: 3, high: 10}
+      min_child_weight: {dist: loguniform, low: 0.5, high: 20.0}
+      subsample: {dist: uniform, low: 0.6, high: 1.0}
+      colsample_bytree: {dist: uniform, low: 0.6, high: 1.0}
+      gamma: {dist: uniform, low: 0.0, high: 5.0}
+      reg_lambda: {dist: loguniform, low: 0.01, high: 10.0}
+      reg_alpha: {dist: loguniform, low: 0.0001, high: 1.0}
+    lightgbm:
+      n_estimators: {dist: randint, low: 200, high: 800}
+      learning_rate: {dist: loguniform, low: 0.01, high: 0.3}
+      num_leaves: {dist: randint, low: 31, high: 255}
+      max_depth: {choice: [-1, 8, 12, 16]}
+      min_child_samples: {dist: randint, low: 10, high: 200}
+      subsample: {dist: uniform, low: 0.6, high: 1.0}
+      colsample_bytree: {dist: uniform, low: 0.6, high: 1.0}
+      reg_lambda: {dist: loguniform, low: 0.01, high: 10.0}
+      reg_alpha: {dist: loguniform, low: 0.0001, high: 1.0}
+    catboost:
+      iterations: {dist: randint, low: 200, high: 800}
+      learning_rate: {dist: loguniform, low: 0.01, high: 0.3}
+      depth: {dist: randint, low: 4, high: 10}
+      l2_leaf_reg: {dist: loguniform, low: 1.0, high: 10.0}
+      random_strength: {dist: uniform, low: 0.0, high: 2.0}
+      bagging_temperature: {dist: uniform, low: 0.0, high: 1.0}
+
+stacking:
+  base_learners: [random_forest, xgboost, lightgbm, catboost]   # [P §7.8]
+  meta_learner: lightgbm                                        # [P §7.8]
+  # Shallower than the level-0 LightGBM space above [P §7.8]; values are [D-16].
+  meta_fixed: {subsample_freq: 1, verbose: -1, deterministic: true, force_row_wise: true}
+  meta_space:
+    n_estimators: {dist: randint, low: 50, high: 300}
+    learning_rate: {dist: loguniform, low: 0.01, high: 0.2}
+    num_leaves: {dist: randint, low: 4, high: 15}
+    max_depth: {dist: randint, low: 2, high: 4}
+    min_child_samples: {dist: randint, low: 20, high: 500}
+    subsample: {dist: uniform, low: 0.6, high: 1.0}
+    reg_lambda: {dist: loguniform, low: 0.01, high: 10.0}
+
+evaluation:
+  # Operating threshold for precision / recall / F1 / F2 / MCC.  Not specified in the
+  # proposal [D-17].  It is chosen ONLY from pooled inner out-of-fold predictions and
+  # frozen before the outer test fold is scored.
+  threshold_policy: inner_oof_max_f2     # inner_oof_max_f2 | inner_oof_max_mcc | fixed
+  fixed_threshold: 0.5
+  bootstrap_resamples: 10000
+  ci_level: 0.95                         # [P §7.10]
+
+statistics:                              # [P §7.13]
+  alpha: 0.05
+  metrics: [pr_auc_ap, mcc, f2, f1, roc_auc]
+  primary_metric: pr_auc_ap
+  bh_scope: family                       # family: BH across all pairs x metrics of a family | family_metric [D-18]
+
+ablation:                                # [P §7.6]
+  enabled: true
+  retune: false                          # false: "re-fit" with the hyperparameters selected for the full graph set [D-19]
+
+explainability:                          # [P §7.11]
+  enabled: true
+  top_k_positive: 20                     # K is referenced but not given a value in the proposal [D-20]
+  background_size: 1000                  # [P §7.11, §8.3]
+  representative_size: 1000              # [P §7.11]
+  representative_allocation: proportional_min1   # proportional_min1 | equal  [D-21]
+  amount_column: amount_paid
+  faithfulness_holdout_size: 200         # part of the representative sample held out from aggregation [D-22]
+  explain_counterpart_feature_set: true  # also explain the conventional/graph counterpart (RQ4) [D-23]
+  agreement_top_k: 5
+  deletion_top_k: 3
+  consistency_background_size: 100
+  local_plots: 5
+  shap:
+    tree_feature_perturbation: interventional
+    tree_model_output: probability
+    agnostic_background_size: 1000       # background rows used by the model-agnostic explainer (stacking)
+    agnostic_max_evals: auto
+    stability_repeats: 5                 # background re-draws for SHAP stability
+  lime:
+    num_samples: 5000
+    discretize_continuous: true
+    training_sample_size: 10000          # rows of the ORIGINAL distribution used for LIME's perturbation statistics
+    stability_repeats: 5
+
+contingency:
+  # [P §9.2] permitted, but only as an explicit, logged deviation.  Default: OFF.
+  restrict_stacking_to_best_imbalance: false
+
+compute:
+  n_jobs: 8                              # threads given to each estimator / resampler
+  n_jobs_per_learner:                    # measured 2026-10-14: Random Forest 58.8 s -> 41.0 s with 16 threads;
+    random_forest: 16                    # LightGBM was slower with 16, CatBoost / XGBoost unchanged -> keep 8
+  numba_threads: 8                       # threads for pivot-sampled betweenness
+  save_fold_models: false                # per-outer-fold fitted models are estimation vehicles; not stored by default
+  prevent_sleep: true                    # keep Windows awake while run/resume is active (no setting is changed)
